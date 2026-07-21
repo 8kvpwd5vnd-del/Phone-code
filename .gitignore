@@ -1,0 +1,12 @@
+# MPLAB X / XC32 build artifacts (generated when the project is created
+# per docs/MCC_SETUP.md)
+firmware/**/build/
+firmware/**/dist/
+firmware/**/debug/
+firmware/**/*.mk
+firmware/**/nbproject/private/
+firmware/**/.generated_files/
+
+# Python
+__pycache__/
+*.pyc
