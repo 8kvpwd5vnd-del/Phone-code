@@ -1,0 +1,170 @@
+#!/usr/bin/env python3
+"""Builds the FAT12 image for the mass-storage volume and emits it as
+firmware/msd_image/msd_image.c (a const array linked at the fixed flash
+address the MSD media driver serves).
+
+Volume: 256 KB, 512 B/sector, 1 sector/cluster, 2 FATs, 64 root entries.
+Contents: README.TXT + MODESW.PY from host-utility/.
+
+Run from anywhere: paths are resolved relative to this script. Re-run
+whenever host-utility/ changes, then rebuild the firmware.
+"""
+
+import os
+import struct
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+REPO = os.path.dirname(HERE)
+
+VOLUME_SIZE = 256 * 1024
+SECTOR = 512
+TOTAL_SECTORS = VOLUME_SIZE // SECTOR      # 512
+RESERVED = 1
+NUM_FATS = 2
+FAT_SECTORS = 2                            # 503 clusters * 1.5 B < 1024 B
+ROOT_ENTRIES = 64
+ROOT_SECTORS = ROOT_ENTRIES * 32 // SECTOR # 4
+DATA_START = RESERVED + NUM_FATS * FAT_SECTORS + ROOT_SECTORS  # sector 9
+VOLUME_ADDR = 0x9D180000
+LABEL = b"PHONECODE  "
+
+FILES = [
+    ("README  TXT", os.path.join(REPO, "host-utility", "volume_readme.txt")),
+    ("MODESW  PY ", os.path.join(REPO, "host-utility", "modeswitch.py")),
+]
+
+
+def boot_sector():
+    bs = bytearray(SECTOR)
+    bs[0:3] = b"\xEB\x3C\x90"
+    bs[3:11] = b"PHONECD "
+    struct.pack_into("<H", bs, 11, SECTOR)
+    bs[13] = 1                              # sectors/cluster
+    struct.pack_into("<H", bs, 14, RESERVED)
+    bs[16] = NUM_FATS
+    struct.pack_into("<H", bs, 17, ROOT_ENTRIES)
+    struct.pack_into("<H", bs, 19, TOTAL_SECTORS)
+    bs[21] = 0xF8                           # media descriptor
+    struct.pack_into("<H", bs, 22, FAT_SECTORS)
+    struct.pack_into("<H", bs, 24, 63)      # sectors/track
+    struct.pack_into("<H", bs, 26, 255)     # heads
+    bs[36] = 0x80                           # drive number
+    bs[38] = 0x29                           # extended boot signature
+    struct.pack_into("<I", bs, 39, 0x50C0DE01)  # volume id
+    bs[43:54] = LABEL
+    bs[54:62] = b"FAT12   "
+    bs[510:512] = b"\x55\xAA"
+    return bs
+
+
+def fat12_set(fat, cluster, value):
+    off = cluster + cluster // 2
+    if cluster % 2 == 0:
+        fat[off] = value & 0xFF
+        fat[off + 1] = (fat[off + 1] & 0xF0) | ((value >> 8) & 0x0F)
+    else:
+        fat[off] = (fat[off] & 0x0F) | ((value << 4) & 0xF0)
+        fat[off + 1] = (value >> 4) & 0xFF
+
+
+def dir_entry(name11, attr, first_cluster, size):
+    e = bytearray(32)
+    e[0:11] = name11
+    e[11] = attr
+    struct.pack_into("<H", e, 26, first_cluster)
+    struct.pack_into("<I", e, 28, size)
+    return e
+
+
+def build_image():
+    img = bytearray(VOLUME_SIZE)
+    img[0:SECTOR] = boot_sector()
+
+    fat = bytearray(FAT_SECTORS * SECTOR)
+    fat[0:3] = b"\xF8\xFF\xFF"              # reserved clusters 0,1
+
+    root = bytearray(ROOT_SECTORS * SECTOR)
+    root[0:32] = dir_entry(LABEL, 0x08, 0, 0)
+
+    next_cluster = 2
+    dir_index = 1
+    for name11, path in FILES:
+        with open(path, "rb") as f:
+            data = f.read()
+        clusters = max(1, (len(data) + SECTOR - 1) // SECTOR)
+        first = next_cluster
+        for i in range(clusters):
+            c = first + i
+            fat12_set(fat, c, 0xFFF if i == clusters - 1 else c + 1)
+            sec = DATA_START + (c - 2)
+            chunk = data[i * SECTOR:(i + 1) * SECTOR]
+            img[sec * SECTOR:sec * SECTOR + len(chunk)] = chunk
+        next_cluster += clusters
+        root[dir_index * 32:(dir_index + 1) * 32] = dir_entry(
+            name11.encode("ascii"), 0x20, first, len(data))
+        dir_index += 1
+
+    for n in range(NUM_FATS):
+        off = (RESERVED + n * FAT_SECTORS) * SECTOR
+        img[off:off + len(fat)] = fat
+    off = (RESERVED + NUM_FATS * FAT_SECTORS) * SECTOR
+    img[off:off + len(root)] = root
+    return img
+
+
+def self_check(img):
+    assert img[510:512] == b"\x55\xAA"
+    assert struct.unpack_from("<H", img, 11)[0] == SECTOR
+    root_off = (RESERVED + NUM_FATS * FAT_SECTORS) * SECTOR
+    names = []
+    for i in range(ROOT_ENTRIES):
+        e = img[root_off + i * 32: root_off + (i + 1) * 32]
+        if e[0] == 0:
+            break
+        if e[11] != 0x08:
+            first, = struct.unpack_from("<H", e, 26)
+            size, = struct.unpack_from("<I", e, 28)
+            sec = DATA_START + (first - 2)
+            blob = bytes(img[sec * SECTOR: sec * SECTOR + size])
+            names.append((e[0:11].decode("ascii"), size, blob))
+    assert [n for n, _, _ in names] == [n for n, _ in FILES]
+    for (_, size, blob), (_, path) in zip(names, FILES):
+        with open(path, "rb") as f:
+            src = f.read()
+        assert size == len(src) and blob == src, "content mismatch"
+    return names
+
+
+def emit_c(img, out_path):
+    last = len(img)
+    while last > 0 and img[last - 1] == 0:
+        last -= 1
+
+    with open(out_path, "w") as f:
+        f.write(
+            "/*\n"
+            " * msd_image.c — GENERATED by tools/make_msd_image.py; do not edit.\n"
+            " * FAT12 volume image linked at the MSD media address. Bytes past\n"
+            " * the last non-zero are zero-filled by the sized initializer.\n"
+            " */\n\n"
+            "#include \"../src/app/app_msd.h\"\n\n"
+            "const uint8_t gAppMsdImage[APP_MSD_VOLUME_SIZE]\n"
+            "    __attribute__((address(0x%08X), keep)) =\n{\n" % VOLUME_ADDR)
+        for i in range(0, last, 16):
+            row = ",".join("0x%02X" % b for b in img[i:i + 16])
+            f.write("    %s%s\n" % (row, "," if i + 16 < last else ""))
+        f.write("};\n")
+
+
+def main():
+    img = build_image()
+    names = self_check(img)
+    out = os.path.join(REPO, "firmware", "msd_image", "msd_image.c")
+    emit_c(img, out)
+    print("OK: %s" % out)
+    for name, size, _ in names:
+        print("   %s  %6d bytes" % (name, size))
+
+
+if __name__ == "__main__":
+    main()
